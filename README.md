@@ -40,7 +40,7 @@ So a list of numbers that is right for one year can be wrong for another. The to
 
 ## Install
 
-1. Download the repository ZIP (Code > Download ZIP) and extract it.
+1. Download the source code ZIP of the [latest release](https://github.com/djarrard/ffiec_arcgis_tools/releases/latest) and extract it.
 2. In ArcGIS Pro, open the Catalog pane, right-click Toolboxes, choose Add Toolbox and pick `FFIEC Tools.pyt`.
 3. Expand the toolbox and double-click a tool.
 
