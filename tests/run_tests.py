@@ -1,10 +1,11 @@
 r"""Checks for FFIEC Tools.pyt.
 
-With ArcGIS Pro's Python, it checks the decisions the tools make, then runs both tools on small made-up data:
+With ArcGIS Pro's Python, it checks the decisions the tools make, then runs the tools on small made-up data:
 
     "C:\Program Files\ArcGIS\Pro\bin\Python\Scripts\propy.bat" tests\run_tests.py
 
-Add --package to also run both tools on a real package's tracts (do this for each new year's package):
+Add --package to also run the tools on a real package's tracts (do this for each new year's package). Give two
+or more years' tracts, and each year is also compared with the next:
 
     ... tests\run_tests.py --package "C:\data\FFIEC_Tracts_2026\commondata\ffiec_2026_full.gdb\tracts"
 
@@ -110,7 +111,7 @@ def number_text(t, c):
 @test("decisions")
 def sets_are_well_formed(t, c):
     assert len(t.WEB_LAYER) == 43
-    for name, numberings in list(t.COLUMN_SETS.items()) + [("common", t.COMMON_SET)]:
+    for name, numberings in list(t.COLUMN_SETS.items()) + [("common", t.COMMON_SET), ("compare", t.COMPARE_SET)]:
         for numbers, expect in numberings:
             assert len(numbers) == len(set(numbers)), name
             assert all(n in expect for n in numbers), (name, [n for n in numbers if n not in expect])
@@ -271,6 +272,159 @@ def enrich_with_a_layer_that_is_not_ffiec(t, c):
     assert "only unified_fips, income_level_category" in " ".join(text for _, text in plan["warnings"])
 
 
+def tract_row(n, income=3, flag=None, year="2025", msa="33860", percent=100.0, state="Alabama"):
+    """One tract as the comparison reads it from a layer."""
+    return (f"01001{n:06d}", year, msa, percent, income, flag, state)
+
+
+@test("decisions")
+def comparison_reads_the_same_things_every_year(t, c):
+    for year in YEARS_2020 + YEARS_2022:
+        plan = t.plan_compare_layer(fields_for(year))
+        assert plan["errors"] == [], (year, plan["errors"])
+        income, flag = ("ffiec_1205", "ffiec_1212") if year in YEARS_2020 else ("ffiec_15", "ffiec_22")
+        assert plan["read"] == {"id": "unified_fips", "year": "ffiec_1", "msa": "ffiec_2", "percent": "ffiec_13",
+                                "income": income, "flag": flag}, (year, plan["read"])
+        assert plan["places"] == {name: name for name in ("StateName", "CountyName", "MSAName")}, plan["places"]
+    assert all(n in t.COMPARE_ROLES for numbers, _ in t.COMPARE_SET for n in numbers)
+    assert all(kind in ("TEXT", "DOUBLE") for _, kind, _, _ in t.CHANGE_FIELDS)
+    # a shapefile cuts field names to 10 characters: each output's names must still differ
+    places = [t.TRACT_ID] + t.PLACE_FIELDS
+    for names in (places + ["year_earlier", "year_later"] + [name for name, _, _, _ in t.CHANGE_FIELDS],
+                  places + ["only_in", "year", "income_level", "distressed"]):
+        assert len({name[:10].lower() for name in names}) == len(names), names
+
+
+@test("decisions")
+def comparison_says_what_a_layer_lacks(t, c):
+    def said(fields, hidden=0):
+        return " ".join(t.plan_compare_layer(fields, hidden)["errors"])
+    assert "no columns named ffiec_" in said([("OBJECTID", "OBJECTID", "OID"), ("NAME", "Name", "String")])
+    assert "22 (the distressed or underserved flag)" in said(fields_for("2026", numbers=[1, 2, 13, 15]))
+    assert "1,200 of this layer's fields are turned off" in said(fields_for("2026", numbers=[1, 2, 13, 15]), 1200)
+    assert "1212 (the distressed or underserved flag)" in said(fields_for("2021", numbers=[1, 2, 13, 1205]))
+    assert "can't be confirmed" in said(fields_for("2026", described=False))
+    assert "no unified_fips field" in said([f for f in fields_for("2026") if f[0] != "unified_fips"])
+    as_number = [(name, alias, "Double" if name == "unified_fips" else kind)
+                 for name, alias, kind in fields_for("2026")]
+    assert "leading zero" in said(as_number)
+    for numbers in (t.WEB_LAYER, t.INCOME):     # what either of those extracts keeps is enough to compare
+        assert said(fields_for("2026", numbers=numbers)) == "", numbers
+    assert said(fields_for("2026"), hidden=5) == ""      # fields turned off that the comparison doesn't read
+
+
+@test("decisions")
+def values_as_each_year_stores_them(t, c):
+    levels = ((1, "Low"), (2, "Moderate"), (3, "Middle"), (4, "Upper"), (0, "Not available"), (None, "Not available"),
+              ("", "Not available"), (" 3 ", "Middle"), (3.0, "Middle"), ("3.0", "Middle"), (5, None), (-1, None),
+              (2.5, None), ("Middle", None), (float("nan"), None), (float("inf"), None))
+    for value, level in levels:
+        assert t.income_level(value) == level, value
+    flags = (("X", "Yes"), ("x", "Yes"), ("1", "Yes"), (1, "Yes"), (1.0, "Yes"), (None, "No"), ("", "No"), (" ", "No"),
+             ("0", "No"), (0, "No"), ("?", None), (2, None), ("Distressed", None))
+    for value, flag in flags:
+        assert t.flag_value(value) == flag, value
+
+
+@test("decisions")
+def comparison_finds_what_changed(t, c):
+    """2023 marks the flag with X or a blank and 2024 with 1 or 0. The same designation, stored the other way,
+    must not count as a change; nor must a tract with no income level in either year."""
+    same = range(10, 60)
+    earlier = [tract_row(n, 3, None, "2023") for n in same] + [
+        tract_row(1, 2, "X", "2023"),                               # the same in both: moderate, flagged
+        tract_row(2, 2, None, "2023", msa="11111", percent=79.5),   # moderate to middle; its MSA/MD code changes
+        tract_row(3, 3, " ", "2023"),                               # middle to moderate, and newly flagged
+        tract_row(4, 4, "X", "2023"),                               # no longer flagged
+        tract_row(5, 0, None, "2023"),                              # no level in either year: code 0, then no code
+        tract_row(6, 1, None, "2023"),                              # low to moderate: low or moderate both years
+        tract_row(7, 3, None, "2023", state="Connecticut")]         # in 2023 only
+    later = [tract_row(n, 3, "0", "2024") for n in same] + [
+        tract_row(1, 2, "1", "2024"), tract_row(2, 3, "0", "2024", msa="22222", percent=81.0),
+        tract_row(3, 2, "1", "2024"), tract_row(4, 4, "0", "2024"), tract_row(5, None, "0", "2024"),
+        tract_row(6, 2, "0", "2024"), tract_row(8, 3, "0", "2024", state="Connecticut"),
+        tract_row(9, 3, "0", "2024", state="Connecticut")]
+    result = t.compare_tracts(earlier, later)
+    assert result["errors"] == [] and result["years"] == ("2023", "2024"), result["errors"]
+    assert result["tracts"] == (57, 58) and result["shared"] == 56, (result["tracts"], result["shared"])
+    changed = {int(change["tract"][5:]): change for change in result["changed"]}
+    assert sorted(changed) == [2, 3, 4, 6], sorted(changed)
+    assert [change["tract"] for change in result["changed"]] == sorted(change["tract"] for change in result["changed"])
+    two, three, four, six = (changed[n] for n in (2, 3, 4, 6))
+    assert (two["income_earlier"], two["income_later"], two["income_change"]) == ("Moderate", "Middle",
+                                                                                  "Moderate to Middle"), two
+    assert two["lmi_change"] == "No longer low or moderate income" and two["distress_change"] == "No change", two
+    assert (two["msa_earlier"], two["msa_later"], two["pct_earlier"], two["pct_later"]) == (
+        "11111", "22222", 79.5, 81.0), two
+    assert three["lmi_change"] == "Became low or moderate income", three
+    assert (three["distress_earlier"], three["distress_later"]) == ("No", "Yes"), three
+    assert three["distress_change"] == "Became distressed or underserved", three
+    assert four["income_change"] == "No change" and four["lmi_change"] == "No change", four
+    assert four["distress_change"] == "No longer distressed or underserved", four
+    assert six["income_change"] == "Low to Moderate" and six["lmi_change"] == "No change", six
+    assert result["counts"] == {"changed": 4, "income": 3, "flag": 2, "both": 1, "became_lmi": 1, "left_lmi": 1,
+                                "became_flagged": 1, "left_flagged": 1, "income_with_msa": 1}, result["counts"]
+    assert [tract["tract"] for tract in result["only_earlier"]] == ["01001000007"]
+    assert [tract["tract"] for tract in result["only_later"]] == ["01001000008", "01001000009"]
+    warned = " ".join(result["warnings"])
+    assert "1 tract only in the earlier layer (Connecticut 1)" in warned, warned
+    assert "2 tracts only in the later layer (Connecticut 2)" in warned, warned
+    lines = " ".join(t.compare_summary(result))
+    for words in ("2023 data, 57 tracts", "2024 data, 58 tracts", "In both: 56", "4 tracts changed",
+                  "Income level: 3. 1 became low or moderate income and 1 no longer are",
+                  "The MSA/MD code changed too for 1 of those 3",
+                  "Distressed or underserved: 2. 1 became distressed or underserved and 1 no longer are",
+                  "Both changed for 1 of them"):
+        assert words in lines, (words, lines)
+
+
+@test("decisions")
+def comparison_refuses_what_would_mislead(t, c):
+    def rows(year, numbers=range(1, 41)):
+        return [tract_row(n, year=year) for n in numbers]
+
+    def said(earlier, later):
+        return " ".join(t.compare_tracts(earlier, later)["errors"])
+    across = said(rows("2021"), rows("2022"))
+    assert "2021 data is drawn on 2010 census tracts" in across and "2022 data on 2020 census tracts" in across, across
+    assert "2010 census tracts" in said(rows("2020"), rows("2026"))
+    assert said(rows("2020"), rows("2021")) == "" and said(rows("2022"), rows("2026")) == ""
+    assert "Swap them" in said(rows("2026"), rows("2025"))
+    apart = said(rows("2025", range(1, 41)), rows("2026", range(11, 51)))       # each lacks a quarter of the other
+    assert "Only 30 tracts are in both layers: 75% of the earlier layer's 40" in apart, apart
+    assert "different census tracts or cover different areas" in apart, apart
+    assert "No tract ID is in both layers" in said(rows("2025", range(1, 5)), rows("2026", range(5, 9)))
+    assert "more than once (01001000001)" in said(rows("2025") + [tract_row(1, year="2025")], rows("2026"))
+    assert "1 tract with no tract ID" in said(rows("2025") + [(None,) + tract_row(1)[1:]], rows("2026"))
+    assert "more than one year's data (2024, 2025)" in said(rows("2025") + [tract_row(99, year="2024")], rows("2026"))
+    codes = said(rows("2025"), rows("2026") + [tract_row(n, income=7, year="2026") for n in (98, 99)])
+    assert "The later layer has income level values that aren't FFIEC's codes 0 to 4 ('7') in 2 tracts" in codes, codes
+    marks = said(rows("2025") + [tract_row(99, flag="?")], rows("2026"))
+    assert "The earlier layer has distressed or underserved values that are neither yes" in marks and "('?')" in marks
+    assert "The earlier layer has no tracts to compare" in said([], rows("2026"))
+    assert "The earlier layer has no collection year" in said(rows(None), rows("2026"))
+    assert "'soon', which isn't a year" in said(rows("2025"), rows("soon"))
+
+
+@test("decisions")
+def comparing_one_area_or_one_year_twice(t, c):
+    """A layer of one area against a whole year: nothing is wrong with the tracts they share."""
+    earlier = [tract_row(n, 2, year="2025") for n in range(1, 11)]
+    later = [tract_row(n, 3 if n == 1 else 2, year="2026", state="Alabama" if n <= 10 else "Texas")
+             for n in range(1, 201)]
+    result = t.compare_tracts(earlier, later)
+    assert result["errors"] == [] and result["counts"]["changed"] == 1, result
+    assert len(result["only_later"]) == 190 and result["only_earlier"] == []
+    assert "190 tracts only in the later layer (Texas 190)" in " ".join(result["warnings"]), result["warnings"]
+    same = t.compare_tracts(earlier, list(earlier))
+    assert same["errors"] == [] and same["changed"] == [] and same["counts"]["changed"] == 0
+    assert "Both layers hold 2025 data" in " ".join(same["warnings"]), same["warnings"]
+    assert "No tract's income level or distressed or underserved flag differs" in " ".join(t.compare_summary(same))
+    unnamed = t.compare_tracts([tract_row(n, state=None) for n in range(1, 41)],
+                               [tract_row(n, year="2026", state=None) for n in range(1, 42)])
+    assert "1 tract only in the later layer (state 01 1)" in " ".join(unnamed["warnings"]), unnamed["warnings"]
+
+
 # ---- in ArcGIS Pro, on made-up data ---------------------------------------------------------------------------
 
 def stopped(function, **arguments):
@@ -317,13 +471,53 @@ def build_data(folder):
         for i, xy in enumerate([(500, 500), (1500, 500), (500, 1500), (1500, 1500), (5000, 5000), (1000, 500)], 1):
             rows.insertRow([xy, i, "from the application"])
     data["points"] = points
+    data.update(build_comparison(gdb, mercator))
     return data
+
+
+# The made-up comparison layers, by square: (income code, flag) in the earlier year and in the later one.
+# Squares 1 and 25 are in one year only. Every other square is middle income and not flagged in both.
+COMPARED = {2: ((2, None), (3, "0")),       # moderate to middle; its MSA/MD code changes too
+            3: ((3, " "), (2, "1")),        # middle to moderate, and newly flagged
+            4: ((4, "X"), (4, "0")),        # no longer flagged
+            5: ((0, None), (None, "0")),    # no level in either year: code 0, then no code at all
+            6: ((1, None), (2, "0"))}       # low to moderate
+
+
+def build_comparison(gdb, reference):
+    """Two years of one 5 by 5 block of tracts, stored as the 2023 and 2024 packages store them: the flag is X or
+    blank in the earlier year, 1 or 0 in the later. And the earlier year once more, in the 2021 numbering."""
+    import arcpy
+    made = {}
+    places = ["unified_fips", "StateName", "CountyName", "MSAName"]
+    for name, year, squares, numbers in (("compare_2023", "2023", range(1, 25), (1, 2, 13, 15, 22)),
+                                         ("compare_2024", "2024", range(2, 26), (1, 2, 13, 15, 22)),
+                                         ("compare_2021", "2021", range(1, 25), (1, 2, 13, 1205, 1212))):
+        fc = arcpy.management.CreateFeatureclass(gdb, name, "POLYGON", spatial_reference=reference)[0]
+        kinds = dict(zip(numbers, ("TEXT", "TEXT", "DOUBLE", "LONG", "TEXT")))
+        arcpy.management.AddFields(
+            fc, [[f"ffiec_{n}", kinds[n], DESCRIPTIONS[year][str(n)][:255]] for n in numbers]
+            + [[place, "TEXT", place, 40] for place in places])
+        later = year == "2024"
+        with arcpy.da.InsertCursor(fc, ["SHAPE@"] + [f"ffiec_{n}" for n in numbers] + places) as rows:
+            for i in squares:
+                x, y = 1000 * ((i - 1) % 5), 1000 * ((i - 1) // 5)
+                corners = [(x, y), (x, y + 1000), (x + 1000, y + 1000), (x + 1000, y), (x, y)]
+                shape = arcpy.Polygon(arcpy.Array([arcpy.Point(*corner) for corner in corners]), reference)
+                income, flag = COMPARED.get(i, ((3, None), (3, "0")))[later]
+                percent = None if later and i == 4 else 50.0 + i + later       # square 4 has none in the later year
+                rows.insertRow([shape, year, "22222" if later and i == 2 else "11111", percent, income, flag,
+                                f"010010000{i:02d}", "Georgia" if i == 25 else "Alabama", f"County {year}",
+                                f"Metro {year}"])
+        made[name] = fc
+    return made
 
 
 @test("pro")
 def toolbox_loads_with_its_parameters(t, c):
     import arcpy
-    assert sorted(arcpy.ListTools("*_ffiec")) == ["enrich_portfolio_ffiec", "extract_ffiec_columns_ffiec"]
+    assert sorted(arcpy.ListTools("*_ffiec")) == ["compare_designations_ffiec", "enrich_portfolio_ffiec",
+                                                  "extract_ffiec_columns_ffiec"]
     seen = {tool: [(p.name, p.datatype, p.parameterType, p.direction) for p in arcpy.GetParameterInfo(tool)]
             for tool in arcpy.ListTools("*_ffiec")}
     names = [p[0] for p in seen["extract_ffiec_columns_ffiec"]]
@@ -333,6 +527,13 @@ def toolbox_loads_with_its_parameters(t, c):
                                                                "unmatchedCount"]
     assert seen["extract_ffiec_columns_ffiec"][4][1:] == ("Feature Class", "Required", "Output"), seen
     assert seen["enrich_portfolio_ffiec"][4][1:] == ("Feature Class", "Required", "Output"), seen
+    compare = seen["compare_designations_ffiec"]
+    assert [p[0] for p in compare] == ["earlierLayer", "laterLayer", "changedTracts", "unmatchedTracts",
+                                       "changedCount", "incomeChangedCount", "flagChangedCount",
+                                       "onlyEarlierCount", "onlyLaterCount"], compare
+    assert compare[2][1:] == ("Feature Class", "Required", "Output"), compare
+    assert compare[3][1:] == ("Feature Class", "Optional", "Output"), compare
+    assert all(p[1:] == ("Long", "Derived", "Output") for p in compare[4:]), compare
 
 
 @test("pro")
@@ -529,6 +730,153 @@ def dialog_messages(t, c):
     assert "StateName (joined as StateName_1)" in p[tool.MODE].message, p[tool.MODE].message
 
 
+@test("pro")
+def compare_two_years(t, c):
+    import arcpy
+    out, lone = c["gdb"] + r"\changed", c["gdb"] + r"\in_one_year"
+    result = arcpy.ffiec.compare_designations(earlierLayer=c["compare_2023"], laterLayer=c["compare_2024"],
+                                              changedTracts=out, unmatchedTracts=lone)
+    assert [result.getOutput(i) for i in range(2, 7)] == ["4", "3", "2", "1", "1"], result.getMessages()
+    aliases = {f.name: f.aliasName for f in arcpy.ListFields(out)}
+    assert aliases["income_earlier"] == "Income level 2023", aliases
+    assert aliases["distress_later"] == "Distressed or underserved 2024", aliases
+    names = (["unified_fips", "StateName", "CountyName", "MSAName", "year_earlier", "year_later"]
+             + [name for name, _, _, _ in t.CHANGE_FIELDS])
+    assert [name for name in field_names(out) if name in names] == names, field_names(out)
+    with arcpy.da.SearchCursor(out, names + ["SHAPE@XY", "SHAPE@AREA"]) as rows:
+        got = {row[0]: row[1:] for row in rows}
+    alabama = ("Alabama", "County 2024", "Metro 2024", "2023", "2024")      # the later year's names
+    want = {
+        "01001000002": alabama + ("Moderate", "Middle", "Moderate to Middle", "No longer low or moderate income",
+                                  "No", "No", "No change", 52.0, 53.0, "11111", "22222"),
+        "01001000003": alabama + ("Middle", "Moderate", "Middle to Moderate", "Became low or moderate income",
+                                  "No", "Yes", "Became distressed or underserved", 53.0, 54.0, "11111", "11111"),
+        "01001000004": alabama + ("Upper", "Upper", "No change", "No change",
+                                  "Yes", "No", "No longer distressed or underserved", 54.0, None, "11111", "11111"),
+        "01001000006": alabama + ("Low", "Moderate", "Low to Moderate", "No change",
+                                  "No", "No", "No change", 56.0, 57.0, "11111", "11111")}
+    assert {tract: values[:-2] for tract, values in got.items()} == want, got
+    for tract, values in got.items():           # each tract has its own square
+        i = int(tract[-2:])
+        (x, y), area = values[-2:]
+        middle = (1000 * ((i - 1) % 5) + 500, 1000 * ((i - 1) // 5) + 500)
+        assert abs(x - middle[0]) < 0.01 and abs(y - middle[1]) < 0.01 and abs(area - 1e6) < 1, (tract, values[-2:])
+
+    with arcpy.da.SearchCursor(lone, ["unified_fips", "only_in", "year", "StateName", "CountyName", "MSAName",
+                                      "income_level", "distressed", "SHAPE@XY"]) as rows:
+        alone = {row[0]: row[1:] for row in rows}
+    assert sorted(alone) == ["01001000001", "01001000025"], sorted(alone)
+    assert alone["01001000001"][:7] == ("Earlier layer", "2023", "Alabama", "County 2023", "Metro 2023", "Middle", "No")
+    assert alone["01001000025"][:7] == ("Later layer", "2024", "Georgia", "County 2024", "Metro 2024", "Middle", "No")
+    assert [round(v) for v in alone["01001000001"][7]] == [500, 500], alone["01001000001"]
+    assert [round(v) for v in alone["01001000025"][7]] == [4500, 4500], alone["01001000025"]
+    said = result.getMessages()
+    for words in ("2023 data, 24 tracts", "2024 data, 24 tracts", "In both: 23", "4 tracts changed",
+                  "The MSA/MD code changed too for 1 of those 3", "4 tracts written", "with the 2024 layer's shapes",
+                  "2 tracts in only one year written"):
+        assert words in said, (words, said)
+    warned = result.getMessages(1)
+    assert "1 tract only in the earlier layer (Alabama 1) and 1 tract only in the later layer (Georgia 1)" in warned
+    assert "empty number" not in warned, warned         # a geodatabase keeps tract 4's missing percent empty
+
+
+@test("pro")
+def compare_selected_tracts_into_a_shapefile(t, c):
+    """A selection on both layers limits the comparison to it. A shapefile shortens the field names, and the
+    values must still land in the right fields."""
+    import arcpy
+    layers = []
+    for year in ("2023", "2024"):
+        layer = arcpy.management.MakeFeatureLayer(c[f"compare_{year}"], f"ffiec_test_compare_{year}")[0]
+        arcpy.management.SelectLayerByAttribute(
+            layer, "NEW_SELECTION", "unified_fips IN ('01001000003', '01001000004', '01001000007')")
+        layers.append(layer)
+    out = str(Path(c["gdb"]).parent / "changed.shp")
+    result = arcpy.ffiec.compare_designations(earlierLayer=layers[0], laterLayer=layers[1], changedTracts=out)
+    assert [result.getOutput(i) for i in range(2, 7)] == ["2", "1", "2", "0", "0"], result.getMessages()
+    said = result.getMessages()
+    assert "In both: 3" in said and "name an output for them" not in said, said
+    names = field_names(out)
+    start = names.index("unified_fi")
+    assert names[start:] == [name[:10] for name in ["unified_fips", "StateName", "CountyName", "MSAName",
+                                                    "year_earlier", "year_later"]
+                             + [name for name, _, _, _ in t.CHANGE_FIELDS]], names
+    with arcpy.da.SearchCursor(out, names[start:]) as rows:
+        got = {row[0]: row[1:] for row in rows}
+    assert got == {
+        "01001000003": ("Alabama", "County 2024", "Metro 2024", "2023", "2024", "Middle", "Moderate",
+                        "Middle to Moderate", "Became low or moderate income", "No", "Yes",
+                        "Became distressed or underserved", 53.0, 54.0, "11111", "11111"),
+        "01001000004": ("Alabama", "County 2024", "Metro 2024", "2023", "2024", "Upper", "Upper", "No change",
+                        "No change", "Yes", "No", "No longer distressed or underserved", 54.0, 0.0, "11111",
+                        "11111")}, got
+    # tract 4 has no income percent in the later year, and a shapefile has no way to leave a number empty
+    warned = result.getMessages(1)
+    assert "can't hold an empty number, so 1 tract with no income percent in one of the years has 0" in warned, warned
+    for layer in layers:
+        arcpy.management.Delete(layer)
+    # without the second output, the tracts in one year only are counted and the tool says how to get them
+    result = arcpy.ffiec.compare_designations(earlierLayer=c["compare_2023"], laterLayer=c["compare_2024"],
+                                              changedTracts=c["gdb"] + r"\changed_alone")
+    assert [result.getOutput(i) for i in range(4, 7)] == ["2", "1", "1"], result.getMessages()
+    assert "name an output for them" in result.getMessages(), result.getMessages()
+
+
+@test("pro")
+def compare_stops_when_it_would_mislead(t, c):
+    import arcpy
+    compare, out = arcpy.ffiec.compare_designations, c["gdb"] + r"\changed_refused"
+    said = stopped(compare, earlierLayer=c["compare_2021"], laterLayer=c["compare_2024"], changedTracts=out)
+    assert "2021 data is drawn on 2010 census tracts" in said and "2024 data on 2020 census tracts" in said, said
+    said = stopped(compare, earlierLayer=c["compare_2024"], laterLayer=c["compare_2023"], changedTracts=out)
+    assert "Swap them" in said, said
+    # the made-up 2026 tracts hold numbers where FFIEC's codes and flags would be
+    said = stopped(compare, earlierLayer=c["compare_2024"], laterLayer=c["2026"], changedTracts=out)
+    assert "The later layer has income level values that aren't FFIEC's codes 0 to 4" in said, said
+    assert "neither yes (X or 1) nor no (blank or 0)" in said, said
+    said = stopped(compare, earlierLayer=c["compare_2023"], laterLayer=c["compare_2024"], changedTracts=out,
+                   unmatchedTracts=out)
+    assert "different names" in said, said
+    assert not arcpy.Exists(out)
+    # one year against itself, in the 2021 numbering: allowed, said plainly, and nothing differs
+    result = compare(earlierLayer=c["compare_2021"], laterLayer=c["compare_2021"], changedTracts=out)
+    assert [result.getOutput(i) for i in range(2, 7)] == ["0", "0", "0", "0", "0"], result.getMessages()
+    assert "Both layers hold 2021 data" in result.getMessages(1), result.getMessages(1)
+    assert "No tract's income level or distressed or underserved flag differs" in result.getMessages()
+    assert int(arcpy.management.GetCount(out)[0]) == 0
+    aliases = {f.name: f.aliasName for f in arcpy.ListFields(out)}
+    assert aliases["income_earlier"] == "Income level 2021, earlier layer", aliases["income_earlier"]
+
+
+@test("pro")
+def compare_dialog_messages(t, c):
+    """What the comparison's dialog shows before the tool is run."""
+    tool = t.compare_designations()
+    p = tool.getParameterInfo()
+    tool.updateParameters(p)
+    tool.updateMessages(p)                                    # nothing chosen yet: nothing to complain about
+    assert not any(x.hasError() for x in p)
+    p[tool.EARLIER].value = c["compare_2021"]
+    p[tool.LATER].value = c["compare_2024"]
+    tool.updateMessages(p)
+    assert p[tool.LATER].hasError() and "2010 census tracts" in p[tool.LATER].message, p[tool.LATER].message
+    assert not p[tool.EARLIER].hasError()
+    p = tool.getParameterInfo()
+    p[tool.EARLIER].value = c["2026"]
+    p[tool.LATER].value = c["points"]
+    tool.updateMessages(p)
+    assert p[tool.LATER].hasError() and "no columns named ffiec_" in p[tool.LATER].message, p[tool.LATER].message
+    assert not p[tool.EARLIER].hasError(), p[tool.EARLIER].message
+    p = tool.getParameterInfo()
+    p[tool.EARLIER].value = c["compare_2023"]
+    p[tool.LATER].value = c["compare_2023"]
+    p[tool.OUT].value = c["gdb"] + r"\same_name"
+    p[tool.ONLY].value = c["gdb"] + r"\SAME_NAME"
+    tool.updateMessages(p)
+    assert p[tool.LATER].hasWarning() and "Both layers hold 2023 data" in p[tool.LATER].message, p[tool.LATER].message
+    assert p[tool.ONLY].hasError() and "different names" in p[tool.ONLY].message, p[tool.ONLY].message
+
+
 # ---- in ArcGIS Pro, on a real package -------------------------------------------------------------------------
 
 @test("package")
@@ -573,6 +921,59 @@ def tools_on_real_tracts(t, c):
         assert not wrong, (tracts, wrong[:3])
         c["notes"].append(f"{tracts}: {len(columns)} FFIEC columns, {total:,} tracts; {note}; "
                           f"{placed} points each got its own tract's fields")
+
+
+def designations_in(tracts):
+    """A real package's year and its designations by tract, read the plain way: the test's own reading, to hold
+    the tool's against. {tract ID: (income level code, with 0 for none; whether the tract is flagged)}."""
+    import arcpy
+    income, flag = ("ffiec_1205", "ffiec_1212") if "ffiec_1247" in field_names(tracts) else ("ffiec_15", "ffiec_22")
+    found, years = {}, set()
+    with arcpy.da.SearchCursor(tracts, ["unified_fips", "ffiec_1", income, flag]) as rows:
+        for fips, year, code, mark in rows:
+            years.add(str(year).strip())
+            found[fips] = (code or 0, str(mark or "").strip() in ("X", "1"))
+    assert len(years) == 1, (tracts, years)
+    return years.pop(), found
+
+
+@test("package")
+def comparison_on_real_tracts(t, c):
+    """With two or more --package feature classes: each year compared with the next."""
+    import arcpy
+    if len(c["packages"]) < 2:
+        c["notes"].append("the comparison was NOT run on real tracts: give two years' tracts after --package")
+        return
+    held = sorted((designations_in(tracts) + (tracts,) for tracts in c["packages"]), key=lambda x: x[0])
+    for i, ((first, a, earlier), (second, b, later)) in enumerate(zip(held, held[1:])):
+        out, lone = c["gdb"] + rf"\package_{i}_changed", c["gdb"] + rf"\package_{i}_one_year"
+        arguments = dict(earlierLayer=earlier, laterLayer=later, changedTracts=out, unmatchedTracts=lone)
+        if int(first) < 2022 <= int(second):
+            said = stopped(arcpy.ffiec.compare_designations, **arguments)
+            assert "2010 census tracts" in said and not arcpy.Exists(out), said
+            c["notes"].append(f"{first} with {second}: refused, as it should be across the change of census tracts")
+            continue
+        result = arcpy.ffiec.compare_designations(**arguments)
+        shared = set(a) & set(b)
+        income = {fips for fips in shared if a[fips][0] != b[fips][0]}
+        flag = {fips for fips in shared if a[fips][1] != b[fips][1]}
+        want = [len(income | flag), len(income), len(flag), len(set(a) - shared), len(set(b) - shared)]
+        got = [int(result.getOutput(n)) for n in range(2, 7)]
+        assert got == want, (first, second, got, want, result.getMessages())
+        with arcpy.da.SearchCursor(out, ["unified_fips", "income_later", "distress_later"]) as rows:
+            written = {fips: (level, flagged) for fips, level, flagged in rows}
+        assert set(written) == income | flag, (first, second, len(written))
+        assert all((flagged == "Yes") == b[fips][1] for fips, (level, flagged) in written.items()), (first, second)
+        # the package's own income level field must say what the tool read from the FFIEC column
+        levels = ("Low", "Moderate", "Middle", "Upper")
+        with arcpy.da.SearchCursor(later, ["unified_fips", "income_level_category"]) as rows:
+            differ = [(fips, category, written[fips][0]) for fips, category in rows if fips in written
+                      and (category if category in levels else "Not available") != written[fips][0]]
+        assert not differ, (first, second, differ[:5])
+        assert int(arcpy.management.GetCount(lone)[0]) == want[3] + want[4], (first, second)
+        c["notes"].append(f"{first} with {second}: {want[0]:,} tracts changed ({want[1]:,} by income level, "
+                          f"{want[2]:,} by the flag), {want[3]:,} only in {first}, {want[4]:,} only in {second}; "
+                          "as a plain reading of the two years has it")
 
 
 # ---- running ---------------------------------------------------------------------------------------------------
@@ -627,7 +1028,7 @@ def main():
     if without_pro:
         print(f"NOT RUN: the {len(TESTS['pro'])} checks that run the tools in ArcGIS Pro ({without_pro}).")
     elif not packages:
-        print("NOT RUN: the check on a real package (give its tracts feature class after --package).")
+        print("NOT RUN: the checks on real packages (give their tracts feature classes after --package).")
     return 1 if failed else 0
 
 

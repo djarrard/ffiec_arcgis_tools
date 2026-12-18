@@ -9,16 +9,19 @@ below is built around them:
   * A ready-made set of columns is only used after every one of its columns' descriptions has been compared with
     the wording the set expects. A layer that doesn't match stops the tool; it never returns a different column.
 
+The comparison tool matches two years' tracts on their tract ID, so it compares only years drawn on the same
+census tracts, and it reads each year's values the way that year stores them.
+
 Everything that decides what a tool does is plain Python with no ArcGIS call (parse_numbers, resolve_set,
-plan_extract, plan_enrich), so tests/run_tests.py can check it without ArcGIS Pro. The tool classes only read
-fields, call a geoprocessing tool and report.
+plan_extract, plan_enrich, compare_tracts), so tests/run_tests.py can check it without ArcGIS Pro. The tool
+classes only read fields and rows, call geoprocessing tools and report.
 """
 import os
 import re
 
 import arcpy
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 NUMBERED = re.compile(r"^ffiec_(\d+)$", re.IGNORECASE)
 
@@ -115,6 +118,43 @@ NAMED_FIELDS = ["unified_fips", "StateName", "StateAbbv", "StateAbbrev", "County
 MODE_COMMON = "Common FFIEC Fields"
 MODE_ALL = "Join All Fields from FFIEC Layer"
 MODE_MANUAL = "Manually Select Fields"
+
+# What the comparison tool reads, in each numbering: the year, the MSA/MD code, tract income as a percent of the
+# area's, the income level and the distressed or underserved flag.
+COMPARE_SET = [([1, 2, 13, 15, 22], EXPECT_2022), ([1, 2, 13, 1205, 1212], EXPECT_2020)]
+COMPARE_ROLES = {1: "year", 2: "msa", 13: "percent", 15: "income", 22: "flag", 1205: "income", 1212: "flag"}
+ROLE_LABELS = {"year": "the collection year", "msa": "the MSA/MD code",
+               "percent": "tract income as a percent of the area's", "income": "the income level",
+               "flag": "the distressed or underserved flag"}
+TRACT_ID = "unified_fips"       # every package's tract ID: state, county and tract codes, 11 characters
+PLACE_FIELDS = ["StateName", "CountyName", "MSAName"]
+# FFIEC's income level codes. Tracts it has no level for carry 0, or nothing at all (island areas, mostly).
+INCOME_LEVELS = {0: "Not available", 1: "Low", 2: "Moderate", 3: "Middle", 4: "Upper"}
+LOW_OR_MODERATE = ("Low", "Moderate")
+# FFIEC's files mark the flag with X and leave it blank otherwise. The packages from 2024 on store 1 and 0.
+FLAG_YES, FLAG_NO = ("x", "1", "y", "yes"), ("", "0", "n", "no")
+NO_CHANGE = "No change"
+# The year FFIEC's files moved to a new census's tracts: {year: (the census before, the census from then on)}.
+NEW_TRACTS = {2022: ("2010", "2020")}
+# Layers on the same tracts share nearly all of them. Among the 2020-2026 packages the least is 99.0% (2023 with
+# 2024, when Connecticut's tracts were renumbered); 2021 with 2022, across the change of census, is 85% and 73%.
+SHARED_AT_LEAST = 0.95
+# The changed-tracts output's fields after the tract ID, the place names and the two years:
+# (name, type, alias, where {a} and {b} are the two years, text length). A shapefile cuts field names to 10
+# characters, so every output field's name is its own within its first 10.
+CHANGE_FIELDS = [
+    ("income_earlier", "TEXT", "Income level {a}", 13),
+    ("income_later", "TEXT", "Income level {b}", 13),
+    ("income_change", "TEXT", "Income level change", 30),
+    ("lmi_change", "TEXT", "Low or moderate income change", 40),
+    ("distress_earlier", "TEXT", "Distressed or underserved {a}", 3),
+    ("distress_later", "TEXT", "Distressed or underserved {b}", 3),
+    ("distress_change", "TEXT", "Distressed or underserved change", 40),
+    ("pct_earlier", "DOUBLE", "Tract income as a percent of the area's {a}", None),
+    ("pct_later", "DOUBLE", "Tract income as a percent of the area's {b}", None),
+    ("msa_earlier", "TEXT", "MSA/MD code {a}", 5),
+    ("msa_later", "TEXT", "MSA/MD code {b}", 5),
+]
 
 NOT_FFIEC = ("This layer has no columns named ffiec_<number>. These tools work on the FFIEC Census Tracts layer "
              "packages from ArcGIS Online; the toolbox's README lists them.")
@@ -347,6 +387,247 @@ def plan_enrich(tract_fields, portfolio_names, mode, picked=None, hidden=0):
     return plan
 
 
+def tract_count(count):
+    return f"{count:,} tract" + ("" if count == 1 else "s")
+
+
+def plan_compare_layer(fields, hidden=0):
+    """What a comparison reads from one tracts layer. fields: [(name, alias, type)]; hidden: how many of the
+    layer's fields are turned off, which fields doesn't list.
+
+    Returns a dict: read ({what: field name} for 'id', 'year', 'msa', 'percent', 'income' and 'flag'), places
+    ({StateName, CountyName or MSAName: the layer's field of that name}, those it has) and errors ([text])."""
+    plan = {"read": {}, "places": {}, "errors": []}
+    off = " " + turned_off_text(hidden) if hidden else ""
+    columns = numbered_columns(fields)
+    if not columns:
+        plan["errors"].append(NOT_FFIEC + off)
+        return plan
+    by_name = {field[0].lower(): field for field in fields}
+    if TRACT_ID not in by_name:
+        plan["errors"].append(f"This layer has no {TRACT_ID} field, the tract ID that the two years are matched "
+                              "on." + off)
+    elif by_name[TRACT_ID][2] != "String":
+        plan["errors"].append(f"This layer's {TRACT_ID} field is a number. Tract IDs are text: as a number they "
+                              "lose their leading zero.")
+    else:
+        plan["read"]["id"] = by_name[TRACT_ID][0]
+    use, lacks, problem = resolve_set(COMPARE_SET, columns)
+    if problem:
+        plan["errors"].append(f"The columns to compare can't be confirmed in this layer: {problem}.")
+    elif lacks:
+        missing = [f"{n} ({ROLE_LABELS[COMPARE_ROLES[n]]})" for n in lacks]
+        plan["errors"].append(f"This layer doesn't have column{'s' if len(lacks) > 1 else ''} {listing(missing)}, "
+                              "which the comparison needs." + off)
+    for n in use:
+        plan["read"][COMPARE_ROLES[n]] = columns[n][0]
+    plan["places"] = {name: by_name[name.lower()][0] for name in PLACE_FIELDS if name.lower() in by_name}
+    return plan
+
+
+def plain_text(value):
+    """A value as text: nothing for none, and a whole number without a decimal point."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return "" if value is None else str(value).strip()
+
+
+def number(value):
+    try:
+        return None if value is None or str(value).strip() == "" else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def income_level(value):
+    """FFIEC's income level code in words; None for a value that isn't one of its codes. A tract with no code
+    at all is 'Not available', as one with code 0 is: either way FFIEC gives it no level."""
+    text = plain_text(value)
+    if not text:
+        return INCOME_LEVELS[0]
+    try:
+        code = float(text)
+        return INCOME_LEVELS.get(int(code)) if code == int(code) else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def flag_value(value):
+    """The distressed or underserved flag as 'Yes' or 'No'; None for a value that is neither."""
+    text = plain_text(value).lower()
+    return "Yes" if text in FLAG_YES else "No" if text in FLAG_NO else None
+
+
+def check_years(earlier, later):
+    """Whether layers holding these two collection years can be compared: (error, warning), each text or None."""
+    for which, year in (("earlier", earlier), ("later", later)):
+        if not year.isdigit():
+            return (f"The {which} layer has no collection year." if not year
+                    else f"The {which} layer's collection year is '{year}', which isn't a year."), None
+    first, second = int(earlier), int(later)
+    if first > second:
+        return f"The earlier layer holds {first} data and the later layer {second} data. Swap them.", None
+    for year, (before, since) in sorted(NEW_TRACTS.items()):
+        if first < year <= second:
+            return (f"FFIEC's {first} data is drawn on {before} census tracts and its {second} data on {since} "
+                    "census tracts, so the same tract ID can be a different area in each. Compare two years on "
+                    f"the same tracts: both before {year}, or both from {year} on."), None
+    if first == second:
+        return None, (f"Both layers hold {first} data. The result shows how the two layers differ, not a change "
+                      "between years.")
+    return None, None
+
+
+def tracts_by_id(rows):
+    """One layer's rows as {tract ID: what is compared}, its collection year, and what stops it being compared
+    ([text], each reading on from 'The earlier layer' or 'The later layer')."""
+    tracts, years, blank, repeated, levels, flags = {}, set(), 0, set(), {}, {}
+    for tract, year, msa, percent, income, flag, state in rows:
+        if tract is None or not str(tract).strip():
+            blank += 1
+            continue
+        tract = str(tract)
+        if tract in tracts:
+            repeated.add(tract)
+            continue
+        years.add(plain_text(year))
+        level, flagged = income_level(income), flag_value(flag)
+        if level is None:
+            levels[plain_text(income)] = levels.get(plain_text(income), 0) + 1
+        if flagged is None:
+            flags[plain_text(flag)] = flags.get(plain_text(flag), 0) + 1
+        tracts[tract] = {"tract": tract, "income": level, "distressed": flagged, "msa": plain_text(msa),
+                         "percent": number(percent), "state": plain_text(state) or f"state {tract[:2]}"}
+    problems = []
+    if not tracts and not blank:
+        problems.append("has no tracts to compare.")
+    if blank:
+        problems.append(f"has {tract_count(blank)} with no tract ID.")
+    if repeated:
+        problems.append(f"has {len(repeated):,} tract ID{'' if len(repeated) == 1 else 's'} more than once "
+                        f"({listing(sorted(repeated), 3)}), so its tracts can't be matched one to one.")
+    if len(years) > 1:
+        problems.append(f"holds more than one year's data ({listing(sorted(years))}).")
+    if levels:
+        problems.append("has income level values that aren't FFIEC's codes 0 to 4 ("
+                        + listing(sorted(f"'{value}'" for value in levels), 5)
+                        + f") in {tract_count(sum(levels.values()))}.")
+    if flags:
+        problems.append("has distressed or underserved values that are neither yes (X or 1) nor no (blank or 0) ("
+                        + listing(sorted(f"'{value}'" for value in flags), 5)
+                        + f") in {tract_count(sum(flags.values()))}.")
+    return tracts, (next(iter(years)) if len(years) == 1 else None), problems
+
+
+def by_state(tracts):
+    """'Connecticut 883, Texas 12' for a list of tracts, the states with most first."""
+    counts = {}
+    for tract in tracts:
+        counts[tract["state"]] = counts.get(tract["state"], 0) + 1
+    return listing([f"{state} {count:,}" for state, count in sorted(counts.items(), key=lambda x: (-x[1], x[0]))], 4)
+
+
+def compare_tracts(earlier, later):
+    """Compare two years' designations, tract by tract.
+
+    earlier, later: one row per tract, as its layer holds it: (tract ID, collection year, MSA/MD code, tract
+    income as a percent of the area's, income level code, distressed or underserved flag, state name).
+
+    Returns a dict: years (the two collection years), tracts (how many each layer has), shared (how many are in
+    both), changed (one dict per tract whose income level or flag differs, in tract ID order), only_earlier and
+    only_later (the tracts with no partner), counts, errors and warnings ([text]). With errors, the comparison
+    wasn't made."""
+    result = {"years": (None, None), "tracts": (0, 0), "shared": 0, "changed": [], "only_earlier": [],
+              "only_later": [], "counts": {}, "errors": [], "warnings": []}
+    first, first_year, problems = tracts_by_id(earlier)
+    result["errors"] += [f"The earlier layer {text}" for text in problems]
+    second, second_year, problems = tracts_by_id(later)
+    result["errors"] += [f"The later layer {text}" for text in problems]
+    result["years"], result["tracts"] = (first_year, second_year), (len(first), len(second))
+    if first_year is not None and second_year is not None:
+        error, warning = check_years(first_year, second_year)
+        if error:
+            result["errors"].append(error)
+        if warning:
+            result["warnings"].append(warning)
+    if result["errors"]:
+        return result
+
+    shared = sorted(set(first) & set(second))
+    result["shared"] = len(shared)
+    result["only_earlier"] = [first[tract] for tract in sorted(set(first) - set(second))]
+    result["only_later"] = [second[tract] for tract in sorted(set(second) - set(first))]
+    if not shared:
+        result["errors"].append("No tract ID is in both layers.")
+        return result
+    if len(shared) < SHARED_AT_LEAST * len(first) and len(shared) < SHARED_AT_LEAST * len(second):
+        result["errors"].append(
+            f"Only {len(shared):,} tracts are in both layers: {len(shared) / len(first):.0%} of the earlier "
+            f"layer's {len(first):,} and {len(shared) / len(second):.0%} of the later layer's {len(second):,}. "
+            "Layers that each lack so many of the other's tracts are drawn on different census tracts or cover "
+            "different areas, and comparing them tract by tract would mislead.")
+        return result
+    lone = [f"{tract_count(len(tracts))} only in the {which} layer ({by_state(tracts)})"
+            for which, tracts in (("earlier", result["only_earlier"]), ("later", result["only_later"])) if tracts]
+    if lone:
+        result["warnings"].append(f"Not compared: {' and '.join(lone)}. A tract in one layer only has nothing to "
+                                  "be compared with, and is not among the changed tracts.")
+
+    counts = dict.fromkeys(("changed", "income", "flag", "both", "became_lmi", "left_lmi", "became_flagged",
+                            "left_flagged", "income_with_msa"), 0)
+    for tract in shared:
+        a, b = first[tract], second[tract]
+        income, flag = a["income"] != b["income"], a["distressed"] != b["distressed"]
+        if not income and not flag:
+            continue
+        was, now = a["income"] in LOW_OR_MODERATE, b["income"] in LOW_OR_MODERATE
+        became, left = (not was and now), (was and not now)
+        marked, cleared = flag and b["distressed"] == "Yes", flag and b["distressed"] == "No"
+        result["changed"].append({
+            "tract": tract,
+            "income_earlier": a["income"], "income_later": b["income"],
+            "income_change": f"{a['income']} to {b['income']}" if income else NO_CHANGE,
+            "lmi_change": ("Became low or moderate income" if became
+                           else "No longer low or moderate income" if left else NO_CHANGE),
+            "distress_earlier": a["distressed"], "distress_later": b["distressed"],
+            "distress_change": ("Became distressed or underserved" if marked
+                                  else "No longer distressed or underserved" if cleared else NO_CHANGE),
+            "pct_earlier": a["percent"], "pct_later": b["percent"],
+            "msa_earlier": a["msa"], "msa_later": b["msa"]})
+        for key, counted in (("changed", True), ("income", income), ("flag", flag), ("both", income and flag),
+                             ("became_lmi", became), ("left_lmi", left), ("became_flagged", marked),
+                             ("left_flagged", cleared), ("income_with_msa", income and a["msa"] != b["msa"])):
+            counts[key] += bool(counted)
+    result["counts"] = counts
+    return result
+
+
+def compare_summary(result):
+    """What a comparison found, as the lines the tool reports."""
+    counts, (first, second) = result["counts"], result["years"]
+    lines = [f"Earlier layer: {first} data, {tract_count(result['tracts'][0])}. Later layer: {second} data, "
+             f"{tract_count(result['tracts'][1])}. In both: {result['shared']:,}."]
+    if not counts["changed"]:
+        return lines + ["No tract's income level or distressed or underserved flag differs."]
+    lines.append(f"{tract_count(counts['changed'])} changed:")
+    if counts["income"]:
+        lines.append(f"  Income level: {counts['income']:,}. {counts['became_lmi']:,} became low or moderate "
+                     f"income and {counts['left_lmi']:,} no longer are.")
+        if counts["income_with_msa"]:
+            lines.append(f"  The MSA/MD code changed too for {counts['income_with_msa']:,} of those "
+                         f"{counts['income']:,}. A tract's level is its income set against its area's.")
+    else:
+        lines.append("  Income level: none.")
+    if counts["flag"]:
+        lines.append(f"  Distressed or underserved: {counts['flag']:,}. {counts['became_flagged']:,} became "
+                     f"distressed or underserved and {counts['left_flagged']:,} no longer are.")
+    else:
+        lines.append("  Distressed or underserved: none.")
+    if counts["both"]:
+        lines.append(f"  Both changed for {counts['both']:,} of them.")
+    return lines
+
+
 # ---- ArcGIS ------------------------------------------------------------------------------------------------
 
 def read_fields(layer):
@@ -412,12 +693,73 @@ def report_year(layer, fields, messages):
             pass    # only a courtesy: the tool's result doesn't depend on it
 
 
+def first_year(layer, field):
+    """The collection year in a layer's first row, as text. Nothing if it can't be read."""
+    try:
+        with arcpy.da.SearchCursor(layer, [field]) as rows:
+            row = next(rows, None)
+        return plain_text(row[0]) if row else ""
+    except Exception:
+        return ""
+
+
+def read_designations(layer, plan):
+    """A tracts layer's rows as compare_tracts takes them, and {tract ID: {place field: name}}."""
+    read, places = plan["read"], list(plan["places"])
+    names = [read[what] for what in ("id", "year", "msa", "percent", "income", "flag")]
+    state = 6 + places.index("StateName") if "StateName" in places else None
+    rows, named = [], {}
+    with arcpy.da.SearchCursor(layer, names + [plan["places"][place] for place in places]) as cursor:
+        for row in cursor:
+            rows.append(tuple(row[:6]) + (row[state] if state is not None else None,))
+            named[row[0]] = dict(zip(places, row[6:]))
+    return rows, named
+
+
+def longest(values, at_least):
+    return max([at_least] + [len(value) for value in values if value])
+
+
+def place_fields(places, values):
+    """Text fields for the state, county and MSA names, long enough for the names in values ([{place: name}])."""
+    labels = {"StateName": "State", "CountyName": "County", "MSAName": "MSA or MD"}
+    return [[place, "TEXT", labels[place], longest([value.get(place) for value in values], 50)] for place in places]
+
+
+def write_tracts(out, fields, sources):
+    """Make the feature class out with fields ([[name, type, alias, length]]) and copy into it, from each of
+    sources ((layer, tract ID field, {tract ID: the fields' values})), those tracts' shapes with their values.
+    Returns how many tracts were written, and how many of them had an empty number written as 0."""
+    arcpy.management.CreateFeatureclass(os.path.dirname(out), os.path.basename(out), "POLYGON",
+                                        spatial_reference=arcpy.Describe(sources[0][0]).spatialReference)
+    arcpy.management.AddFields(out, fields)
+    # by position: a shapefile shortens the names, and has a field of its own ahead of them
+    made = [f for f in arcpy.ListFields(out) if not is_system_field(f.name, f.type)][-len(fields):]
+    # a shapefile has no empty values: text is left blank there, and an empty number can only be written as 0
+    fill = [None if f.isNullable else "" if f.type == "String" else 0 for f in made]
+    reference = arcpy.Describe(out).spatialReference      # the one the output got, which shapes are read in
+    written = zeroed = 0
+    with arcpy.da.InsertCursor(out, ["SHAPE@"] + [f.name for f in made]) as add:
+        for layer, id_field, values in sources:
+            tracts, delimited = sorted(values), arcpy.AddFieldDelimiters(layer, id_field)
+            for start in range(0, len(tracts), 1000):       # a thousand at a time keeps the query short
+                wanted = ", ".join("'" + tract.replace("'", "''") + "'" for tract in tracts[start:start + 1000])
+                with arcpy.da.SearchCursor(layer, [id_field, "SHAPE@"], f"{delimited} IN ({wanted})",
+                                           spatial_reference=reference) as rows:
+                    for tract, shape in rows:
+                        row = values[tract]
+                        add.insertRow([shape] + [blank if value is None else value for value, blank in zip(row, fill)])
+                        zeroed += any(value is None and blank == 0 for value, blank in zip(row, fill))
+                        written += 1
+    return written, zeroed
+
+
 class Toolbox(object):
     def __init__(self):
         self.label = "FFIEC Tools"
         self.alias = "ffiec"
         self.description = f"Tools for the FFIEC Census Tracts layer packages. Version {__version__}."
-        self.tools = [extract_ffiec_columns, enrich_portfolio]
+        self.tools = [extract_ffiec_columns, enrich_portfolio, compare_designations]
 
 
 class extract_ffiec_columns(object):
@@ -614,3 +956,158 @@ class enrich_portfolio(object):
                                        f"boundary ({counter} above 1). Each has the values of one of those tracts.")
         parameters[self.MATCHED].value = matched
         parameters[self.UNMATCHED].value = unmatched
+
+
+class compare_designations(object):
+    EARLIER, LATER, OUT, ONLY, CHANGED, INCOME, FLAG, ONLY_EARLIER, ONLY_LATER = range(9)
+
+    def __init__(self):
+        self.label = "Compare Tract Designations Between Years"
+        self.description = ("Lists the census tracts whose income level or distressed or underserved flag differs "
+                            "between two years of FFIEC data, with both years' values side by side. Tracts are "
+                            "matched on their tract ID, so the two years must be drawn on the same census tracts: "
+                            "2020 with 2021, or any two years from 2022 on. Tracts in only one of the layers are "
+                            "counted, and written to a second output if you name one.")
+        self.canRunInBackground = False
+
+    def getParameterInfo(self):
+        earlier = arcpy.Parameter(displayName="Earlier Year's FFIEC Tracts Layer", name="earlierLayer",
+                                  datatype="GPFeatureLayer", parameterType="Required", direction="Input")
+        earlier.filter.list = ["Polygon"]
+
+        later = arcpy.Parameter(displayName="Later Year's FFIEC Tracts Layer", name="laterLayer",
+                                datatype="GPFeatureLayer", parameterType="Required", direction="Input")
+        later.filter.list = ["Polygon"]
+
+        out = arcpy.Parameter(displayName="Output Changed Tracts", name="changedTracts", datatype="DEFeatureClass",
+                              parameterType="Required", direction="Output")
+
+        only = arcpy.Parameter(displayName="Output Tracts in Only One Year", name="unmatchedTracts",
+                               datatype="DEFeatureClass", parameterType="Optional", direction="Output")
+
+        counts = [arcpy.Parameter(displayName=label, name=name, datatype="GPLong", parameterType="Derived",
+                                  direction="Output")
+                  for label, name in (("Tracts That Changed", "changedCount"),
+                                      ("Tracts Whose Income Level Changed", "incomeChangedCount"),
+                                      ("Tracts Whose Distressed or Underserved Flag Changed", "flagChangedCount"),
+                                      ("Tracts Only in the Earlier Year", "onlyEarlierCount"),
+                                      ("Tracts Only in the Later Year", "onlyLaterCount"))]
+        return [earlier, later, out, only] + counts
+
+    def isLicensed(self):
+        return True
+
+    def updateParameters(self, parameters):
+        return
+
+    def updateMessages(self, parameters):
+        years = []
+        for index in (self.EARLIER, self.LATER):
+            layer = parameters[index].valueAsText
+            fields = read_fields(layer)
+            if fields:      # nothing to say until there is a layer to read
+                plan = plan_compare_layer(fields, turned_off(layer))
+                if plan["errors"]:
+                    parameters[index].setErrorMessage(plan["errors"][0])
+                else:
+                    years.append(first_year(layer, plan["read"]["year"]))
+        if len(years) == 2 and all(years):      # the first row's year: every row is checked when the tool runs
+            error, warning = check_years(*years)
+            if error:
+                parameters[self.LATER].setErrorMessage(error)
+            elif warning:
+                parameters[self.LATER].setWarningMessage(warning)
+        out, only = parameters[self.OUT].valueAsText, parameters[self.ONLY].valueAsText
+        if out and only and os.path.normcase(os.path.normpath(out)) == os.path.normcase(os.path.normpath(only)):
+            parameters[self.ONLY].setErrorMessage("Give the two outputs different names.")
+
+    def execute(self, parameters, messages):
+        layers = {"earlier": parameters[self.EARLIER].valueAsText, "later": parameters[self.LATER].valueAsText}
+        out, out_only = parameters[self.OUT].valueAsText, parameters[self.ONLY].valueAsText
+        if out_only and os.path.normcase(os.path.normpath(out)) == os.path.normcase(os.path.normpath(out_only)):
+            messages.addErrorMessage("Give the two outputs different names.")
+            raise arcpy.ExecuteError
+        plans = {}
+        for which, layer in layers.items():
+            fields = read_fields(layer)
+            if not fields:
+                messages.addErrorMessage(f"Could not read the fields of {layer}.")
+                raise arcpy.ExecuteError
+            plans[which] = plan_compare_layer(fields, turned_off(layer))
+            for text in plans[which]["errors"]:
+                messages.addErrorMessage(f"The {which} layer, {os.path.basename(layer)}: {text}")
+        if any(plan["errors"] for plan in plans.values()):
+            raise arcpy.ExecuteError
+
+        rows, named = {}, {}
+        for which, layer in layers.items():
+            arcpy.SetProgressorLabel(f"Reading the {which} year's tracts...")
+            rows[which], named[which] = read_designations(layer, plans[which])
+        result = compare_tracts(rows["earlier"], rows["later"])
+        if result["errors"]:
+            for text in result["errors"]:
+                messages.addErrorMessage(text)
+            raise arcpy.ExecuteError
+        for line in compare_summary(result):
+            messages.addMessage(line)
+        for text in result["warnings"]:
+            messages.addWarningMessage(text)
+
+        first, second = result["years"]
+        a, b = (first, second) if first != second else (f"{first}, earlier layer", f"{second}, later layer")
+        id_fields = {which: plans[which]["read"]["id"] for which in layers}
+        ids = [tract["tract"] for tract in result["changed"] + result["only_earlier"] + result["only_later"]]
+        tract_id = [TRACT_ID, "TEXT", "Census tract ID", longest(ids, 11)]
+        years = [["year_earlier", "TEXT", "Earlier year", longest([first], 4)],
+                 ["year_later", "TEXT", "Later year", longest([second], 4)]]
+
+        arcpy.SetProgressorLabel("Writing the changed tracts...")
+        places = list(plans["later"]["places"])
+        changed = {}
+        for change in result["changed"]:
+            tract = change["tract"]
+            changed[tract] = ([tract] + [named["later"][tract].get(place) for place in places] + [first, second]
+                              + [change[name] for name, _, _, _ in CHANGE_FIELDS])
+        fields = [tract_id] + place_fields(places, [named["later"][tract] for tract in changed]) + years
+        for name, kind, alias, length in CHANGE_FIELDS:
+            field = [name, kind, alias.format(a=a, b=b)]
+            if kind == "TEXT":
+                field.append(longest([change[name] for change in result["changed"]], length))
+            fields.append(field)
+        written, zeroed = write_tracts(out, fields, [(layers["later"], id_fields["later"], changed)])
+        messages.addMessage(f"{tract_count(written)} written to {out}, with the {second} layer's shapes.")
+        if zeroed:
+            messages.addWarningMessage(f"{os.path.basename(out)} can't hold an empty number, so {tract_count(zeroed)} "
+                                       "with no income percent in one of the years "
+                                       f"{'has' if zeroed == 1 else 'have'} 0 there. A geodatabase feature class "
+                                       "keeps it empty.")
+        if written != len(changed):        # not expected: the tracts were read from this layer a moment ago
+            messages.addWarningMessage(f"{len(changed) - written:,} changed tracts could not be read again "
+                                       "from the later layer and are not in the result.")
+
+        lone = {"earlier": result["only_earlier"], "later": result["only_later"]}
+        if out_only:
+            arcpy.SetProgressorLabel("Writing the tracts in only one year...")
+            places = [place for place in PLACE_FIELDS if any(place in plans[which]["places"] for which in layers)]
+            sources, everyone = [], []
+            for which, year in (("earlier", first), ("later", second)):
+                values = {tract["tract"]: ([tract["tract"], f"{which.capitalize()} layer", year]
+                                           + [named[which][tract["tract"]].get(place) for place in places]
+                                           + [tract["income"], tract["distressed"]]) for tract in lone[which]}
+                sources.append((layers[which], id_fields[which], values))
+                everyone += [named[which][tract["tract"]] for tract in lone[which]]
+            fields = ([tract_id, ["only_in", "TEXT", "Only in", 13],
+                       ["year", "TEXT", "Year", longest([first, second], 4)]]
+                      + place_fields(places, everyone)
+                      + [["income_level", "TEXT", "Income level", 13],
+                         ["distressed", "TEXT", "Distressed or underserved", 3]])
+            written, _ = write_tracts(out_only, fields, sources)
+            messages.addMessage(f"{tract_count(written)} in only one year written to {out_only}.")
+        elif lone["earlier"] or lone["later"]:
+            messages.addMessage("To get the tracts that are in only one year as features, name an output for them.")
+
+        counts = result["counts"]
+        for index, value in ((self.CHANGED, counts["changed"]), (self.INCOME, counts["income"]),
+                             (self.FLAG, counts["flag"]), (self.ONLY_EARLIER, len(lone["earlier"])),
+                             (self.ONLY_LATER, len(lone["later"]))):
+            parameters[index].value = value
