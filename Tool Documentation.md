@@ -1,47 +1,65 @@
 # Tool Documentation
 
-This file serves as documentation for the tools in the python toolbox. The metadata for each individual tool has been populated, and these same documentation concepts are accessible in the tool tips for each tool. Though efforts will be made to ensure both sets are synchronized, this page will represent the most up-to-date documentation for the individual tools.
+Both tools work on the tracts layer of an FFIEC Census Tracts layer package; the [README](README.md#get-the-data) lists the packages. Each tool's description also shows in its dialog in ArcGIS Pro. The parameter help is on this page.
+
+The name in parentheses after each parameter is its name in Python.
 
 ## Extract FFIEC Columns to New Feature Class
 
+`arcpy.ffiec.extract_ffiec_columns`
+
 ### Description
 
-Allows for the extraction of specific columns and column ranges to a new feature class.
+Copies census tracts to a new feature class with only the FFIEC columns you choose.
 
 ### Usage
 
-The raw FFIEC dataset contains 1,212 columns. In the process of creating web resources, performing analyses, or simply managing geospatial resources, some may find that the full dataset is not necessary. This tools allows for the simple extraction of FFIEC fields to a new Census Tracts feature class.
+* Choose columns in any of three ways, or mix them: a ready-made set, columns picked from a list, and column numbers. The result has every column chosen by any of them.
+* The layer's other fields are always kept: the tract ID (`unified_fips`), the state, county and MSA names, the income level category, and in the 2020-2023 packages the Census Bureau's tract fields.
+* If the layer has a selection, only the selected tracts are copied. Select the tracts of an assessment area first to extract just those.
+* The tool's messages list every column it kept with FFIEC's description, and the data year of the layer.
+* A column set is checked before it is used. If a column's description in the layer isn't what the set expects, the tool stops and names the column. This happens with the 2020 and 2021 packages, whose columns are numbered differently; pick columns from the list or type numbers for those years. See [Column numbers change meaning between years](README.md#column-numbers-change-meaning-between-years).
 
 ### Parameters
 
 Parameter | Description
------------| -----------
-FFIEC Layer | The tracts feature class that contains the FFIEC columns and census tract geographies. For best results, use the extracted [FFIEC Census Tracts Layer Package (August 26, 2022 release) Layer Package](https://www.arcgis.com/home/item.html?id=148cb8590c714bcf9e1962ec6a404735) as input.
-FFIEC Column Indexex to Extract | Use this parameter to specify which fields from the FFIEC data file you want present within the output. The parameter can use a series of individual field index references along with ranges. For example, an input of "1-50, 75, 89, 100-110" would be interpreted to pull the matching fields from the dataset and isolate them into a new feature class. The field indexes correspond with [File/Definitions Dictionary spreadsheet](https://www.ffiec.gov/Census/Census_Flat_Files/FFIEC_Census_File_Definitions_26AUG22.xlsx) available from the FFIEC Website. 
-Output Feature Class | The output feature class to be created by the tool.
-
-### Requirements and Resources
-
-* FFIEC 2022 Census Tracts Feature Class - https://www.arcgis.com/home/item.html?id=148cb8590c714bcf9e1962ec6a404735
+--- | ---
+FFIEC Layer (`ffiecLayer`) | The tracts layer of an FFIEC layer package, or any polygon layer with fields named `ffiec_<number>`.
+Column Set (`columnSet`) | Optional. A ready-made set of columns: <ul><li><b>FFIEC web layer columns</b>: the 43 columns of the public FFIEC Census Tracts feature layer on ArcGIS Online. Identifiers, income, CRA flags, population by race and ethnicity, and housing totals.</li><li><b>Income level and CRA flags</b>: 20 columns. Identifiers, MSA/MD and tract median incomes, the income indicator, the CRA distressed and underserved criteria, and the poverty percent.</li><li><b>Population, race and ethnicity</b>: 23 columns. Identifiers, persons, families and households, the minority population and its percent, and population by Hispanic origin and race.</li></ul>
+FFIEC Columns to Add (`columns`) | Optional. Columns picked from the layer's field list. Each column's alias is FFIEC's description of it.
+Column Numbers to Add (`ffiecFields`) | Optional. Column numbers and ranges separated by commas, such as `1-22, 29, 586`. The numbers are those of the layer's own year: see the File Definitions spreadsheet for that year on FFIEC's [flat files page](https://www.ffiec.gov/data/census/flat-files).
+Output Feature Class (`outFC`) | The feature class to create.
 
 ## Enrich Customer Portfolio with FFIEC Data
 
+`arcpy.ffiec.enrich_portfolio`
+
 ### Description
-Associates FFIEC attributes to a customer dataset
+
+Copies points to a new feature class and adds to each point the FFIEC fields of the census tract it falls in.
 
 ### Usage
-Use this tool to enrich an existing geocoded customer dataset with variables from the FFIEC. This tool is intended to be used the output of the Build FFIEC Feature Class tool. It accomplishes the join using the spatial relationship between the individual customer points and the census tract that it intersects.
+
+* The points must already be on the map. If your customers are a table of addresses, [geocode them](https://pro.arcgis.com/en/pro-app/latest/tool-reference/geocoding/geocode-addresses.htm) first.
+* The input points are not changed. The result is a new feature class with the points' own fields and the joined ones.
+* The messages say how many points fell in a tract and how many did not. The result's `Join_Count` field is 0 for a point outside every tract, whose FFIEC fields are empty, and above 1 for a point on a boundary between tracts, which has the values of one of them.
+* If the points already have a field with the name of a joined field, the joined one gets a suffix (`ffiec_15_1`) and the points' own field is left as it is. This is what happens when points enriched with one year's data are enriched again with another's.
+* The messages give the data year of the tracts layer.
 
 ### Parameters
 
 Parameter | Description
------------| -----------
-Customer Point Layer | The input ArcGIS point layer representing the portfolio you wish to enrich. This input MUST be a point layer. If your customers are not yet geocoded, you will need to [geocode your customer table](https://pro.arcgis.com/en/pro-app/latest/tool-reference/geocoding/geocode-addresses.htm) first.
-FFIEC Tracts Layer | The tracts feature class that contains the FFIEC columns and census tract geographies. For best results, use the extracted [FFIEC Census Tracts Layer Package (August 26, 2022 release) Layer Package](https://www.arcgis.com/home/item.html?id=148cb8590c714bcf9e1962ec6a404735) as input.
-Field Selection Mode | The mode by which you want to select which fields from the FFIEC tracts layer to join to the input points.<br><br><ul><li><b>Join All Fields from the FFIEC Layer</b>- this option will join all available fields in the input tracts layer to the customer points.</li><li><b>Manually Select Fields</b> - this option will join all available fields in the input tracts layer to the customer points.</li></ul>
-FFIEC Fields to Join (contextual) | This parameter is only available when the Field Selection Mode parameter is set to "Manually Select Fields". Use this parameter to select the individual fields you wish to join from the tracts layer to the customer layer.
-Output Customer Feature Class | Specify the output location and desired name of the result layer.
+--- | ---
+Portfolio Point Layer (`portfolioLayer`) | The points to enrich: customers, loans, branches.
+FFIEC Tracts Layer (`tractsLayer`) | The tracts layer of an FFIEC layer package.
+Field Selection Mode (`fieldSelectMode`) | Which tract fields to add to the points: <ul><li><b>Common FFIEC Fields</b> (the default): the tract ID, the state name and abbreviation, the county and MSA names, the income level category, and seven FFIEC columns: collection year, MSA/MD code, tract median family income as a percent of the MSA/MD's, FFIEC's estimated MSA/MD median family income, the income indicator, the CRA distressed or underserved flag, and the minority population percent. The seven are found by description, so they are the same from any year's package.</li><li><b>Join All Fields from FFIEC Layer</b>: every field of the tracts layer, more than 1,200 from a full package.</li><li><b>Manually Select Fields</b>: the fields you pick in the next parameter.</li></ul>
+FFIEC Fields to Join (`manualSelect`) | Used when the mode is Manually Select Fields. The tract fields to add.
+Output Customer Feature Class (`resultLayer`) | The feature class to create.
 
-### Requirements and Resources
+### Results in Python
 
-* FFIEC 2022 Census Tracts Feature Class - https://www.arcgis.com/home/item.html?id=148cb8590c714bcf9e1962ec6a404735
+Output | Value
+--- | ---
+`result.getOutput(0)` | The output feature class.
+`result.getOutput(1)` | The number of points that fell in a tract (`matchedCount`).
+`result.getOutput(2)` | The number of points outside every tract (`unmatchedCount`).
