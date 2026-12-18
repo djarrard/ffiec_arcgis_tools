@@ -154,6 +154,15 @@ def listing(items, limit=8):
     return ", ".join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
 
 
+def point_count(count):
+    return f"{count:,} point" + ("" if count == 1 else "s")
+
+
+def turned_off_text(hidden):
+    return (f"{hidden:,} of this layer's fields {'is' if hidden == 1 else 'are'} turned off in its Fields view. "
+            "The tools can't use a field that is turned off, and it won't be in the result.")
+
+
 def parse_numbers(text):
     """'1-22, 29, 586' -> ([1, 2, ... 22, 29, 586], None), or ([], what is wrong with the text)."""
     numbers = []
@@ -211,8 +220,9 @@ def is_system_field(name, field_type):
             or low.startswith(("shape.", "st_area(", "st_length(", "st_perimeter(")))
 
 
-def plan_extract(fields, set_name=None, picked=None, numbers_text=None):
-    """Which fields an extract keeps. fields: [(name, alias, type)] of the layer; picked: field names.
+def plan_extract(fields, set_name=None, picked=None, numbers_text=None, hidden=0):
+    """Which fields an extract keeps. fields: [(name, alias, type)] of the layer; picked: field names;
+    hidden: how many of the layer's fields are turned off, which fields doesn't list.
 
     Returns a dict: keep (field names in the layer's order), columns ([(number, name, description)] of the FFIEC
     columns kept), other (the layer's other fields, always kept), errors and warnings ([(which input, text)],
@@ -220,8 +230,10 @@ def plan_extract(fields, set_name=None, picked=None, numbers_text=None):
     plan = {"keep": [], "columns": [], "other": [], "errors": [], "warnings": []}
     columns = numbered_columns(fields)
     if not columns:
-        plan["errors"].append(("layer", NOT_FFIEC))
+        plan["errors"].append(("layer", NOT_FFIEC + (" " + turned_off_text(hidden) if hidden else "")))
         return plan
+    if hidden:
+        plan["warnings"].append(("layer", turned_off_text(hidden)))
     chosen = []
     if set_name:
         if set_name not in COLUMN_SETS:
@@ -282,12 +294,15 @@ def unique_name(name, taken):
     return candidate
 
 
-def plan_enrich(tract_fields, portfolio_names, mode, picked=None):
+def plan_enrich(tract_fields, portfolio_names, mode, picked=None, hidden=0):
     """Which tract fields a spatial join adds to the points, and what each is called in the result.
+    hidden: how many of the tracts layer's fields are turned off, which tract_fields doesn't list.
 
     Returns a dict: join ([(tract field, name in the result, description)], or None for every field), errors
     and warnings ([(which input, text)], where the input is 'tracts', 'mode' or 'fields')."""
     plan = {"join": [], "errors": [], "warnings": []}
+    if hidden:
+        plan["warnings"].append(("tracts", turned_off_text(hidden)))
     if mode == MODE_ALL:
         plan["join"] = None
         return plan
@@ -335,13 +350,25 @@ def plan_enrich(tract_fields, portfolio_names, mode, picked=None):
 # ---- ArcGIS ------------------------------------------------------------------------------------------------
 
 def read_fields(layer):
-    """[(name, alias, type)] of a layer or feature class; [] when there is none yet or it can't be read."""
+    """[(name, alias, type)] of a layer or feature class; [] when there is none yet or it can't be read.
+
+    A field turned off in a layer's Fields view comes back from ListFields with no name. Those are left out:
+    geoprocessing tools don't read them either."""
     if not layer:
         return []
     try:
-        return [(f.name, f.aliasName, f.type) for f in arcpy.ListFields(layer)]
+        return [(f.name, f.aliasName, f.type) for f in arcpy.ListFields(layer) if f.name]
     except Exception:
         return []
+
+
+def turned_off(layer):
+    """How many of a layer's fields are turned off in its Fields view. 0 for a feature class, which has no view."""
+    try:
+        info = arcpy.Describe(layer).fieldInfo
+        return sum(info.getVisible(i) == "HIDDEN" for i in range(info.count))
+    except Exception:
+        return 0
 
 
 def picked_fields(parameter):
@@ -435,7 +462,7 @@ class extract_ffiec_columns(object):
 
     def plan(self, parameters, fields):
         return plan_extract(fields, parameters[self.SET].valueAsText, picked_fields(parameters[self.COLUMNS]),
-                            parameters[self.NUMBERS].valueAsText)
+                            parameters[self.NUMBERS].valueAsText, turned_off(parameters[self.LAYER].valueAsText))
 
     def updateMessages(self, parameters):
         fields = read_fields(parameters[self.LAYER].valueAsText)
@@ -473,9 +500,8 @@ class extract_ffiec_columns(object):
                                                         field_mapping=mappings)
         written = {field[0].lower() for field in read_fields(out)}
         lost = [name for name in plan["keep"] if name.lower() not in written]
-        if lost:        # a field hidden in the layer's field view isn't exported
-            messages.addWarningMessage(f"Not in the result: {listing(lost)}. Fields turned off in the layer's "
-                                       "Fields view are left out of an export; turn them on and run again.")
+        if lost:        # not expected: the fields a layer has turned off were never in the plan
+            messages.addWarningMessage(f"Not in the result: {listing(lost)}.")
         messages.addMessage(f"{int(arcpy.management.GetCount(out)[0]):,} tracts written to {out}")
 
 
@@ -527,7 +553,7 @@ class enrich_portfolio(object):
 
     def plan(self, parameters, tract_fields, point_fields):
         return plan_enrich(tract_fields, [field[0] for field in point_fields], parameters[self.MODE].valueAsText,
-                           picked_fields(parameters[self.FIELDS]))
+                           picked_fields(parameters[self.FIELDS]), turned_off(parameters[self.TRACTS].valueAsText))
 
     def updateMessages(self, parameters):
         tract_fields = read_fields(parameters[self.TRACTS].valueAsText)
@@ -578,12 +604,13 @@ class enrich_portfolio(object):
                         matched += 1
                         shared += count > 1
         total = matched + unmatched
-        messages.addMessage(f"{total:,} points written to {out}: {matched:,} fall in a tract, {unmatched:,} do not.")
+        messages.addMessage(f"{point_count(total)} written to {out}: {matched:,} in a tract, "
+                            f"{unmatched:,} outside every tract.")
         if unmatched:
-            messages.addWarningMessage(f"{unmatched:,} points are outside every tract: their {counter} is 0 and "
-                                       "their FFIEC fields are empty. Check where they were geocoded.")
+            messages.addWarningMessage(f"{point_count(unmatched)} outside every tract, with {counter} 0 and the FFIEC "
+                                       "fields empty. Check the geocoding.")
         if shared:
-            messages.addWarningMessage(f"{shared:,} points touch more than one tract, usually on a shared boundary "
-                                       f"({counter} above 1). Each has the values of one of those tracts.")
+            messages.addWarningMessage(f"{point_count(shared)} touching more than one tract, usually on a shared "
+                                       f"boundary ({counter} above 1). Each has the values of one of those tracts.")
         parameters[self.MATCHED].value = matched
         parameters[self.UNMATCHED].value = unmatched

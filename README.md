@@ -66,8 +66,8 @@ Parameter names are in the [tool documentation](Tool%20Documentation.md). Call t
 
 ## Requirements
 
-1. ArcGIS Pro 3.0 or later. The toolbox does not work in ArcMap.
-2. A Basic license is enough. No extensions are used.
+1. ArcGIS Pro. Version 2.0.0 was run on ArcGIS Pro 3.7. Its decisions are also tested on Python 3.9 and 3.11, which earlier releases of Pro 3 use, but the tools have not been run on those releases. The toolbox does not work in ArcMap.
+2. Any license level. The tools call Export Features and Spatial Join, which need no extension.
 
 ## Tests
 

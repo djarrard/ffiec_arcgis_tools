@@ -4,10 +4,11 @@
 
 ### Fixed
 
-* **Extract FFIEC Columns** could not finish. It used `os` without importing it, which stops the tool at the export step.
-* Both tools' validation read parameters that are empty when the dialog opens, and in Enrich's default mode on every change.
+* **Enrich Customer Portfolio failed in its default mode**, Join All Fields from FFIEC Layer. Its validation read the list of manually selected fields, which is empty in that mode, and stopped with `'NoneType' object has no attribute 'split'`. Only Manually Select Fields ran.
+* Both tools' validation raised an error while the layer parameter was still empty, as it is when the dialog opens.
 * Extract counted any field containing `ffiec_` as an FFIEC column. The 2022 package's `ffiec_est_med_fam_income` made the tool warn about the very package it was written for, and the field was dropped from the output. Only fields named `ffiec_<number>` are FFIEC columns now; any other field is kept.
-* The output parameters are feature classes, so the dialogs offer a place to save. They were feature layers.
+* Extract called `os.path` without importing `os`. It ran all the same, because ArcGIS Pro hands `os` to a toolbox's code. The import is there now.
+* The output parameters are feature classes. They were typed as feature layers.
 * Extract uses Export Features. Feature Class To Feature Class, which it called before, is deprecated.
 
 ### Changed
@@ -23,6 +24,7 @@
 * Extract: column number ranges are checked as you type, with a message that says what is wrong.
 * Enrich: the messages say how many points fell in a tract, how many fell outside every tract and how many sit on a boundary. The two counts are also outputs for use in Python and ModelBuilder.
 * Both tools report the data year of the tracts layer.
+* Both tools say how many of a layer's fields are turned off in its Fields view. Those fields can't be chosen and are left out of the result, as they are by any geoprocessing tool.
 * `tests/run_tests.py`, with FFIEC's column descriptions from the 2020-2026 packages in `tests/descriptions.json`.
 * `LICENSE`. The README has always said Apache 2.0; the file was missing.
 

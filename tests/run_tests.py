@@ -81,7 +81,8 @@ def toolbox_compiles(t, c):
 
 @test("decisions")
 def every_name_is_defined(t, c):
-    """The toolbox once called os.path without importing os. pyflakes finds that kind of mistake."""
+    """Version 1 called os.path without importing os, and ran only because ArcGIS Pro hands a toolbox os.
+    pyflakes finds that kind of mistake."""
     try:
         from pyflakes import api, reporter
     except ImportError:
@@ -141,7 +142,8 @@ def sets_stop_on_2020_and_2021(t, c):
             plan = t.plan_extract(fields_for(year), set_name=name)
             said = errors_on(plan, "set")
             assert "doesn't fit this layer" in said and "numbered differently" in said, (year, name, plan["errors"])
-            first = "column 23 is 'Total population Hispanic only'" if name.startswith("Population") else "column 15 is 'Total persons'"
+            first = ("column 23 is 'Total population Hispanic only'" if name.startswith("Population")
+                     else "column 15 is 'Total persons'")
             assert first in said, (year, name, said)        # the first column that really is a different one
             assert plan["columns"] == [], (year, name)
         # the columns are still there to pick or to type
@@ -217,6 +219,19 @@ def extract_says_what_is_wrong(t, c):
 
 
 @test("decisions")
+def fields_turned_off_in_the_layer(t, c):
+    fields = fields_for("2026", numbers=[1, 15, 22])        # what a layer lists when it has the rest turned off
+    assert t.plan_extract(fields, numbers_text="1")["warnings"] == []
+    plan = t.plan_extract(fields, numbers_text="1, 15", hidden=1200)
+    assert plan["errors"] == [] and [n for n, _, _ in plan["columns"]] == [1, 15]
+    assert [key for key, text in plan["warnings"] if "1,200 of this layer's fields are turned off" in text] == ["layer"]
+    assert "no column numbered 13" in errors_on(t.plan_extract(fields, numbers_text="13", hidden=1200), "numbers")
+    plan = t.plan_enrich(fields, ["OBJECTID"], t.MODE_ALL, hidden=1)
+    assert plan["join"] is None and plan["warnings"] == [("tracts", t.turned_off_text(1))]
+    assert "1 of this layer's fields is turned off" in t.turned_off_text(1)
+
+
+@test("decisions")
 def only_numbered_fields_count_as_ffiec_columns(t, c):
     """The 2022 package has a field named ffiec_est_med_fam_income. It is an ordinary field."""
     fields = fields_for("2022") + [("ffiec_est_med_fam_income", "FFIEC Estimated Median Family Income", "Integer")]
@@ -231,7 +246,8 @@ def enrich_choices(t, c):
     fields = fields_for("2026")
     assert t.plan_enrich(fields, ["a"], t.MODE_ALL) == {"join": None, "errors": [], "warnings": []}
     plan = t.plan_enrich(fields, ["a"], t.MODE_MANUAL, ["ffiec_580", "msaname"])
-    assert plan["errors"] == [] and [(a, b) for a, b, _ in plan["join"]] == [("ffiec_580", "ffiec_580"), ("MSAName", "MSAName")]
+    assert plan["errors"] == []
+    assert [(a, b) for a, b, _ in plan["join"]] == [("ffiec_580", "ffiec_580"), ("MSAName", "MSAName")]
     assert "Pick at least one field" in errors_on(t.plan_enrich(fields, ["a"], t.MODE_MANUAL, []), "fields")
     assert "no field named nope" in errors_on(t.plan_enrich(fields, ["a"], t.MODE_MANUAL, ["nope"]), "fields")
     assert "isn't a field selection mode" in errors_on(t.plan_enrich(fields, ["a"], "Everything"), "mode")
@@ -310,7 +326,8 @@ def toolbox_loads_with_its_parameters(t, c):
     assert sorted(arcpy.ListTools("*_ffiec")) == ["enrich_portfolio_ffiec", "extract_ffiec_columns_ffiec"]
     seen = {tool: [(p.name, p.datatype, p.parameterType, p.direction) for p in arcpy.GetParameterInfo(tool)]
             for tool in arcpy.ListTools("*_ffiec")}
-    assert [p[0] for p in seen["extract_ffiec_columns_ffiec"]] == ["ffiecLayer", "columnSet", "columns", "ffiecFields", "outFC"]
+    names = [p[0] for p in seen["extract_ffiec_columns_ffiec"]]
+    assert names == ["ffiecLayer", "columnSet", "columns", "ffiecFields", "outFC"], names
     assert [p[0] for p in seen["enrich_portfolio_ffiec"]] == ["portfolioLayer", "tractsLayer", "fieldSelectMode",
                                                                "manualSelect", "resultLayer", "matchedCount",
                                                                "unmatchedCount"]
@@ -329,7 +346,8 @@ def extract_a_set(t, c):
     assert int(arcpy.management.GetCount(out)[0]) == 4
     aliases = {f.name: f.aliasName for f in arcpy.ListFields(out)}
     assert aliases["ffiec_13"] == DESCRIPTIONS["2026"]["13"][:255], aliases["ffiec_13"]
-    with arcpy.da.SearchCursor(out, ["unified_fips", "ffiec_1", "ffiec_13"], sql_clause=(None, "ORDER BY unified_fips")) as rows:
+    by_tract = (None, "ORDER BY unified_fips")
+    with arcpy.da.SearchCursor(out, ["unified_fips", "ffiec_1", "ffiec_13"], sql_clause=by_tract) as rows:
         assert list(rows) == [(f"0100100020{i}", 2026, 130 + i) for i in (1, 2, 3, 4)]
     said = result.getMessages()
     assert "FFIEC data year" in said and "2026" in said and "Keeping 20 FFIEC columns" in said, said
@@ -355,10 +373,37 @@ def extract_only_the_selected_tracts(t, c):
 
 
 @test("pro")
+def a_layer_with_fields_turned_off(t, c):
+    import arcpy
+    info = arcpy.FieldInfo()
+    for name in field_names(c["2026"]):
+        if name not in ("OBJECTID", "Shape", "Shape_Length", "Shape_Area"):
+            info.addField(name, name, "HIDDEN" if name in ("ffiec_13", "MSAName") else "VISIBLE", "NONE")
+    layer = arcpy.management.MakeFeatureLayer(c["2026"], "ffiec_test_hidden", field_info=info)[0]
+    assert t.turned_off(layer) == 2 and t.turned_off(c["2026"]) == 0
+    listed = [name for name, _, _ in t.read_fields(layer)]
+    assert all(listed) and "ffiec_13" not in listed and "ffiec_15" in listed, listed
+    said = stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=layer, ffiecFields="13",
+                   outFC=c["gdb"] + r"\hidden_no")
+    assert "no column numbered 13" in said, said
+    out = c["gdb"] + r"\extract_hidden"
+    result = arcpy.ffiec.extract_ffiec_columns(ffiecLayer=layer, ffiecFields="1, 15", outFC=out)
+    assert numbered(field_names(out)) == [1, 15] and "MSAName" not in field_names(out), field_names(out)
+    assert "2 of this layer's fields are turned off" in result.getMessages(1), result.getMessages(1)
+    assert "Not in the result" not in result.getMessages(1)
+    enriched = c["gdb"] + r"\enrich_hidden"
+    arcpy.ffiec.enrich_portfolio(portfolioLayer=c["points"], tractsLayer=layer, resultLayer=enriched)
+    names = field_names(enriched)
+    assert "ffiec_15" in names and "ffiec_13" not in names and "MSAName" not in names, names
+    arcpy.management.Delete(layer)
+
+
+@test("pro")
 def extract_stops_on_2021_numbering(t, c):
     import arcpy
     out = c["gdb"] + r"\extract_refused"
-    said = stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=c["2021"], columnSet="FFIEC web layer columns", outFC=out)
+    said = stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=c["2021"], columnSet="FFIEC web layer columns",
+                   outFC=out)
     assert "doesn't fit this layer" in said and "column 15 is 'Total persons'" in said, said
     assert not arcpy.Exists(out)
     arcpy.ffiec.extract_ffiec_columns(ffiecLayer=c["2021"], ffiecFields="1205", outFC=out)    # by number it works
@@ -370,7 +415,8 @@ def extract_refuses_bad_input(t, c):
     import arcpy
     out = c["gdb"] + r"\extract_bad"
     assert "Choose a column set" in stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=c["2026"], outFC=out)
-    assert "runs backward" in stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=c["2026"], ffiecFields="5-1", outFC=out)
+    backward = stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=c["2026"], ffiecFields="5-1", outFC=out)
+    assert "runs backward" in backward, backward
     assert "9999" in stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=c["2026"], ffiecFields="9999", outFC=out)
     assert not arcpy.Exists(out)
 
@@ -383,7 +429,8 @@ def enrich_with_the_common_fields(t, c):
     assert (result.getOutput(1), result.getOutput(2)) == ("5", "1"), [result.getOutput(i) for i in range(3)]
     names = field_names(out)
     assert numbered(names) == [1, 2, 13, 14, 15, 22, 29], names
-    for name in ("cust_id", "StateName", "StateName_1", "unified_fips", "income_level_category", "CountyName", "Join_Count"):
+    for name in ("cust_id", "StateName", "StateName_1", "unified_fips", "income_level_category", "CountyName",
+                 "Join_Count"):
         assert name in names, (name, names)
     with arcpy.da.SearchCursor(out, ["cust_id", "Join_Count", "unified_fips", "income_level_category", "ffiec_15",
                                      "StateName", "StateName_1"]) as rows:
@@ -393,7 +440,9 @@ def enrich_with_the_common_fields(t, c):
     assert got[5][0] == 0 and got[5][1] is None and got[5][3] is None and got[5][4] == "from the application", got[5]
     assert got[6][0] == 2 and got[6][1] in ("01001000201", "01001000202"), got[6]
     said = result.getMessages()
-    assert "5 fall in a tract, 1 do not" in said and "touch more than one tract" in said and "2026" in said, said
+    assert "6 points written" in said and "5 in a tract, 1 outside every tract" in said, said
+    assert "1 point outside every tract" in said and "1 point touching more than one tract" in said, said
+    assert "FFIEC data year" in said and "2026" in said, said
 
 
 @test("pro")
@@ -436,7 +485,8 @@ def enrich_points_that_were_enriched_before(t, c):
     """Next year's run on last year's result: its old Join_Count and FFIEC fields must not confuse the counts."""
     import arcpy
     out = c["gdb"] + r"\enriched_twice"
-    result = arcpy.ffiec.enrich_portfolio(portfolioLayer=c["gdb"] + r"\enriched", tractsLayer=c["2026"], resultLayer=out)
+    result = arcpy.ffiec.enrich_portfolio(portfolioLayer=c["gdb"] + r"\enriched", tractsLayer=c["2026"],
+                                          resultLayer=out)
     assert (result.getOutput(1), result.getOutput(2)) == ("5", "1"), result.getMessages()
     names = field_names(out)
     assert "ffiec_15" in names and "ffiec_15_1" in names and "unified_fips_1" in names, names
@@ -475,7 +525,8 @@ def dialog_messages(t, c):
     assert p[tool.FIELDS].hasError() and "Pick at least one field" in p[tool.FIELDS].message
     p[tool.MODE].value = t.MODE_COMMON
     tool.updateMessages(p)
-    assert p[tool.MODE].hasWarning() and "StateName (joined as StateName_1)" in p[tool.MODE].message, p[tool.MODE].message
+    assert p[tool.MODE].hasWarning(), p[tool.MODE].message
+    assert "StateName (joined as StateName_1)" in p[tool.MODE].message, p[tool.MODE].message
 
 
 # ---- in ArcGIS Pro, on a real package -------------------------------------------------------------------------
@@ -495,7 +546,8 @@ def tools_on_real_tracts(t, c):
             assert int(arcpy.management.GetCount(out)[0]) == total, tracts
             note = "web layer set extracted"
         else:
-            said = stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=tracts, columnSet="FFIEC web layer columns", outFC=out)
+            said = stopped(arcpy.ffiec.extract_ffiec_columns, ffiecLayer=tracts,
+                           columnSet="FFIEC web layer columns", outFC=out)
             assert "doesn't fit this layer" in said, said
             note = "sets refused, as they should be for this numbering"
 
@@ -565,7 +617,8 @@ def main():
             except Exception:
                 pass
             shutil.rmtree(folder, ignore_errors=True)
-            for made in set(ROOT.glob("*.pyt.xml")) - sidecars:     # ImportToolbox writes these; keep any that were there
+            # ImportToolbox writes these beside the toolbox; any that were there before are left alone
+            for made in set(ROOT.glob("*.pyt.xml")) - sidecars:
                 made.unlink()
     for note in context["notes"]:
         print("note:", note)

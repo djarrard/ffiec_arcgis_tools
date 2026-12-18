@@ -16,6 +16,7 @@ Copies census tracts to a new feature class with only the FFIEC columns you choo
 
 * Choose columns in any of three ways, or mix them: a ready-made set, columns picked from a list, and column numbers. The result has every column chosen by any of them.
 * The layer's other fields are always kept: the tract ID (`unified_fips`), the state, county and MSA names, the income level category, and in the 2020-2023 packages the Census Bureau's tract fields.
+* A field that is turned off in the layer's Fields view can't be chosen and is not copied. The tool says how many are turned off.
 * If the layer has a selection, only the selected tracts are copied. Select the tracts of an assessment area first to extract just those.
 * The tool's messages list every column it kept with FFIEC's description, and the data year of the layer.
 * A column set is checked before it is used. If a column's description in the layer isn't what the set expects, the tool stops and names the column. This happens with the 2020 and 2021 packages, whose columns are numbered differently; pick columns from the list or type numbers for those years. See [Column numbers change meaning between years](README.md#column-numbers-change-meaning-between-years).
@@ -41,6 +42,7 @@ Copies points to a new feature class and adds to each point the FFIEC fields of 
 ### Usage
 
 * The points must already be on the map. If your customers are a table of addresses, [geocode them](https://pro.arcgis.com/en/pro-app/latest/tool-reference/geocoding/geocode-addresses.htm) first.
+* A field that is turned off in the tracts layer's Fields view is not joined. The tool says how many are turned off.
 * The input points are not changed. The result is a new feature class with the points' own fields and the joined ones.
 * The messages say how many points fell in a tract and how many did not. The result's `Join_Count` field is 0 for a point outside every tract, whose FFIEC fields are empty, and above 1 for a point on a boundary between tracts, which has the values of one of them.
 * If the points already have a field with the name of a joined field, the joined one gets a suffix (`ffiec_15_1`) and the points' own field is left as it is. This is what happens when points enriched with one year's data are enriched again with another's.
