@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.0 (2026-12-17)
+
+### Added
+
+* **Compare Tract Designations Between Years**, a third tool. It lists the tracts whose income level or distressed or underserved flag differs between two years. Each tract has both years' values, the change in words (`Moderate to Middle`, `Became low or moderate income`), each year's tract income percent and MSA/MD code, and the later year's shape. Tracts in only one of the years are counted by state and can be written to a second output.
+* The comparison reads each year as that year's package stores it. The flag is `X` or blank in the packages through 2023 and `1` or `0` from 2024: compared as stored, 2023 and 2024 would differ in every tract. A tract with income level code 0 and one with no code are both `Not available`.
+* The comparison stops where its result would mislead: on years drawn on different census tracts (2021 or earlier against 2022 or later), on layers that each lack more than 5 percent of the other's tracts, on years given the wrong way round, on a tract ID that repeats, and on a value that isn't one of FFIEC's.
+* Tests for the new tool. With two or more years' tracts after `--package`, `tests/run_tests.py` compares each year with the next and holds the result against a plain reading of the two.
+
+The two existing tools are unchanged.
+
 ## 2.0.0 (2026-12-17)
 
 ### Fixed
